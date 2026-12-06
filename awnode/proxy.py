@@ -134,25 +134,34 @@ def _client_is_loopback(request: Request) -> bool:
 
 
 def _authorize(request: Request) -> None:
-    """Loopback callers pass; remote callers need the proxy token. Fail closed.
+    """Direct loopback callers pass; remote or proxied callers need the proxy token. Fail closed.
 
     A request carrying an Origin header is a BROWSER request: a hostile page
     must not ride its user's loopback into the proxy plane, so a foreign
     Origin is refused BEFORE the loopback pass — the same backstop the file
     tools and /mcp/tools already apply (audit fix 2026-10-06).
+
+    Same-host tunnels (cloudflared, awtunnel, nginx) arrive from 127.0.0.1
+    while stamping forwarding headers (X-Forwarded-For, Forwarded, X-Real-IP,
+    CF-Connecting-IP, X-Forwarded-Host, True-Client-IP). Checking
+    ``_is_proxied(request)`` prevents tunneled remote callers from bypassing
+    authentication via the loopback shortcut.
     """
+    from .server import _check_origin, _is_proxied
+
     origin = (request.headers.get("origin") or "").strip()
     if origin:
-        from .server import _check_origin
         if not _check_origin(request):
             raise HTTPException(403, "proxy access denied (cross-origin browser request)")
-    if _client_is_loopback(request):
+    elif (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        raise HTTPException(403, "proxy access denied (cross-site browser request)")
+    if _client_is_loopback(request) and not _is_proxied(request):
         return
     if PROXY_TOKEN:
         presented = request.headers.get("x-aithernode-proxy-token", "")
         if presented and hmac.compare_digest(presented, PROXY_TOKEN):
             return
-    raise HTTPException(403, "proxy access denied (non-loopback caller without proxy token)")
+    raise HTTPException(403, "proxy access denied (non-loopback or proxied caller without proxy token)")
 
 
 def _upstream_for(service: str) -> str:

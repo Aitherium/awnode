@@ -520,6 +520,107 @@ async def add_private_network_access(request, call_next):
     return await call_next(request)
 
 
+# ── Host Header / DNS-Rebinding Guard ───────────────────────────────
+# A DNS-rebound website (http://attacker.example:8090 -> 127.0.0.1) reaches a
+# loopback server as same-origin (no Origin header, Sec-Fetch-Site: same-origin),
+# bypassing CORS and Origin checks. Reject any unapproved Host header at the
+# outermost ASGI layer so DNS rebinding cannot reach /proxy/*, /chat, /mcp/*,
+# /config, /license, /packs/*, or /v1/*.
+
+_LOOPBACK_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "[::1]"})
+
+
+def _parse_host_header(host_header: str) -> Optional[str]:
+    """Return normalized hostname from an HTTP Host header, or None if malformed."""
+    raw = (host_header or "").strip().lower()
+    if not raw or any(ch in raw for ch in (" ", "\t", "\r", "\n", "/", "@", "\\")):
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return None
+        name = raw[: end + 1]
+        rest = raw[end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return None
+        return name
+    if ":" in raw:
+        name, port = raw.split(":", 1)
+        if not port.isdigit():
+            return None
+        return name or None
+    return raw
+
+
+def _allowed_host_names() -> frozenset:
+    """Hostnames accepted by HostGuardMiddleware.
+
+    Loopback names are always allowed; explicit extra hostnames (e.g. a tunnel
+    or reverse-proxy hostname) can be configured via AITHERNODE_ALLOWED_HOSTS
+    (comma-separated) or AITHERNODE_PUBLIC_HOST. Wildcards ('*') are ignored.
+    """
+    extra = set()
+    for env_key in ("AITHERNODE_ALLOWED_HOSTS", "AITHERNODE_PUBLIC_HOST"):
+        for item in os.environ.get(env_key, "").split(","):
+            parsed = _parse_host_header(item)
+            if parsed and parsed != "*":
+                extra.add(parsed)
+    bind = (NODE_BIND_HOST or "").strip().lower()
+    if bind and bind not in ("0.0.0.0", "::", "[::]", "[::]:"):
+        extra.add(f"[{bind}]" if ":" in bind and not bind.startswith("[") else bind)
+    return _LOOPBACK_HOST_NAMES | frozenset(extra)
+
+
+def _host_header_allowed(host_header: str, client_host: str = "") -> bool:
+    name = _parse_host_header(host_header)
+    if not name:
+        return False
+    # Starlette's in-process TestClient defaults to peer='testclient' and Host='testserver'.
+    # Never accept 'testserver' from any real socket peer (such as 127.0.0.1).
+    if name == "testserver" and client_host == "testclient":
+        return True
+    return name in _allowed_host_names()
+
+
+class HostGuardMiddleware:
+    """Outermost pure-ASGI middleware enforcing strict Host header allowlisting."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            host_headers = [
+                v.decode("latin-1")
+                for k, v in scope.get("headers", ())
+                if k.lower() == b"host"
+            ]
+            # Reject missing or duplicate Host headers (request smuggling / rebinding)
+            host_header = host_headers[0] if len(host_headers) == 1 else ""
+            client = scope.get("client")
+            client_host = client[0] if client else ""
+            if not _host_header_allowed(host_header, client_host=client_host):
+                logger.warning(
+                    "Rejected request with disallowed Host header %r from %s",
+                    host_header,
+                    client_host or "unknown",
+                )
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 4403})
+                    return
+                from starlette.responses import JSONResponse
+                resp = JSONResponse(
+                    {"detail": "Host header not permitted (DNS-rebinding protection)"},
+                    status_code=403,
+                )
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(HostGuardMiddleware)
+
+
 # ── Models ──────────────────────────────────────────────────────────
 
 class ChatRequest(BaseModel):
@@ -739,8 +840,16 @@ async def chat(
     import hmac
 
     # ── Auth gate (outside the try below so 401/403 are never masked as 500) ──
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and not _origin_allowed(origin):
+        logger.warning("Cross-origin chat request denied (origin=%r)", origin)
+        raise HTTPException(status_code=403, detail="Cross-origin browser request not permitted")
+    if not origin and (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        logger.warning("Cross-site chat request denied")
+        raise HTTPException(status_code=403, detail="Cross-site browser request not permitted")
+
     client_ip = _get_client_ip(request, x_forwarded_for)
-    if not _is_local_client(client_ip):
+    if _is_proxied(request) or not _is_local_client(client_ip):
         if not authorization or not authorization.startswith("Bearer "):
             logger.warning("Unauthorized chat attempt from %s (no bearer token)", client_ip)
             raise HTTPException(status_code=401, detail="Bearer token required for remote access")
@@ -1312,10 +1421,27 @@ _PROXY_HEADERS = (
 )
 
 
+def _header_ci(request: Request, name: str) -> str:
+    """Case-insensitive header lookup that works on both Starlette Headers and plain dicts."""
+    headers = getattr(request, "headers", None) or {}
+    if hasattr(headers, "items"):
+        target = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == target:
+                return str(v or "")
+        return ""
+    return str(headers.get(name, "") or "")
+
+
 def _is_proxied(request: Request) -> bool:
-    if any((request.headers.get(h) or "").strip() for h in _PROXY_HEADERS):
+    headers = getattr(request, "headers", None) or {}
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).lower() in _PROXY_HEADERS and str(v or "").strip():
+                return True
+    elif any((headers.get(h) or "").strip() for h in _PROXY_HEADERS):
         return True
-    client_ip = _get_client_ip(request, request.headers.get("x-forwarded-for"))
+    client_ip = _get_client_ip(request, _header_ci(request, "x-forwarded-for") or None)
     return not _is_local_client(client_ip)
 
 
@@ -2108,21 +2234,24 @@ def _is_loopback_client(request) -> bool:
 
 
 def _check_file_access_auth(request) -> bool:
-    """Gate filesystem access with non-spoofable authentication.
+    """Gate filesystem/search access with non-spoofable authentication.
 
     Rules:
-    1. Loopback clients (127.0.0.1, ::1) are always allowed (dev convenience).
-    2. Non-loopback clients must present a valid Bearer token (enrolled account).
-    3. Origin header stays as defense-in-depth but is NOT the sole control.
+    1. Direct (non-proxied) loopback clients (127.0.0.1, ::1) are allowed.
+       Same-host tunnels (cloudflared, awtunnel, nginx) stamp proxy forwarding
+       headers while connecting from 127.0.0.1; ``_is_proxied(request)`` forces
+       them through Bearer token verification.
+    2. Non-loopback or proxied clients must present a valid, non-expired Bearer token.
+    3. Origin / Sec-Fetch-Site checks stay as defense-in-depth on /mcp/execute.
 
     Returns True if access is granted, False otherwise.
     """
-    # Loopback is always permitted
-    if _is_loopback_client(request):
+    # Direct, non-proxied loopback is permitted
+    if _is_loopback_client(request) and not _is_proxied(request):
         return True
 
-    # Non-loopback: require enrolled bearer token
-    auth_header = request.headers.get("authorization", "").strip()
+    # Non-loopback or proxied: require valid, non-expired enrolled bearer token
+    auth_header = _header_ci(request, "authorization").strip()
     if not auth_header:
         return False
 
@@ -2131,6 +2260,8 @@ def _check_file_access_auth(request) -> bool:
         return False
 
     presented_token = auth_header[7:].strip()
+    if not presented_token:
+        return False
     enrolled_token = _get_enrolled_bearer_token()
 
     # Enrolled token must exist and match (constant-time comparison)
@@ -2141,10 +2272,16 @@ def _check_file_access_auth(request) -> bool:
     # Constant-time comparison to prevent timing attacks
     import hmac
     try:
-        return hmac.compare_digest(presented_token, enrolled_token)
+        if not hmac.compare_digest(presented_token, enrolled_token):
+            return False
     except Exception as e:
         logger.debug(f"Bearer token comparison failed: {e}")
         return False
+
+    if _is_token_expired(_get_enrolled_token_created_at()) or _enrolled_token_past_expiry():
+        logger.warning("Expired bearer token rejected in _check_file_access_auth")
+        return False
+    return True
 
 
 def _check_origin(request) -> bool:
@@ -2237,8 +2374,8 @@ async def mcp_execute(tool_req: MCPToolRequest, http_request: Request):
     tool_name = tool_req.tool
     arguments = tool_req.arguments or {}
 
-    # File tools: require non-spoofable auth
-    if tool_name in ("read_file", "list_dir"):
+    # File tools and web_search: require non-spoofable auth + browser origin/cross-site guard
+    if tool_name in ("read_file", "list_dir", "web_search"):
         if not _check_file_access_auth(http_request):
             raise HTTPException(403, "Access denied: loopback or valid bearer token required")
         # Browser drive-by defense. A request carrying an Origin header IS a browser
@@ -2246,25 +2383,18 @@ async def mcp_execute(tool_req: MCPToolRequest, http_request: Request):
         # here means another site is calling us cross-origin — deny it (CORS should
         # already have blocked the preflight; this backstops non-preflighted paths).
         # Origin-less callers (local CLI tools, curl) fall through the loopback/bearer
-        # gate as before.
-        origin_present = bool(http_request.headers.get("origin", "").strip())
+        # gate as before, while Sec-Fetch-Site: cross-site is also refused.
+        origin_present = bool(_header_ci(http_request, "origin").strip())
         if origin_present and not _check_origin(http_request):
             logger.warning(
-                "Denied file access: cross-origin browser request from %s (origin %r)",
+                "Denied %s access: cross-origin browser request from %s (origin %r)",
+                tool_name,
                 http_request.client.host if http_request.client else "?",
-                http_request.headers.get("origin", ""),
+                _header_ci(http_request, "origin"),
             )
             raise HTTPException(403, "Access denied: cross-origin browser request not permitted")
-
-    # Web search: egress, so the same non-spoofable gate as the file tools.
-    # (Audit fix 2026-10-06: this was origin-header-only, and a non-browser
-    # caller forges that header trivially.)
-    elif tool_name == "web_search":
-        if not _check_file_access_auth(http_request):
-            raise HTTPException(403, "Access denied: loopback or valid bearer token required")
-        origin_present = bool(http_request.headers.get("origin", "").strip())
-        if origin_present and not _check_origin(http_request):
-            raise HTTPException(403, "Access denied: cross-origin browser request not permitted")
+        if not origin_present and _header_ci(http_request, "sec-fetch-site").strip().lower() == "cross-site":
+            raise HTTPException(403, "Access denied: cross-site browser request not permitted")
 
     # Whitelist check — only allow read-only tools
     if tool_name == "read_file":

@@ -74,18 +74,18 @@ def enrolled(tmp_path, monkeypatch):
 
 def test_chat_local_no_auth_required(enrolled):
     enrolled(token="test-token")
-    srv.TRUSTED_PROXIES = {"testclient"}
+    srv.TRUSTED_PROXIES = set()
     client = TestClient(srv.app)
-    r = client.post("/chat", json={"message": "hi"}, headers={"X-Forwarded-For": "127.0.0.1"})
+    r = client.post("/chat", json={"message": "hi"})
     assert r.status_code != 401
     assert r.status_code != 403
 
 
 def test_chat_ipv6_localhost_no_auth_required(enrolled):
     enrolled(token="test-token")
-    srv.TRUSTED_PROXIES = {"testclient"}
-    client = TestClient(srv.app)
-    r = client.post("/chat", json={"message": "hi"}, headers={"X-Forwarded-For": "::1"})
+    srv.TRUSTED_PROXIES = set()
+    client = TestClient(srv.app, client=("::1", 50000), base_url="http://[::1]:8090")
+    r = client.post("/chat", json={"message": "hi"})
     assert r.status_code != 401
     assert r.status_code != 403
 
@@ -133,8 +133,8 @@ def test_chat_no_enrolled_token_remote_rejected(enrolled):
     enrolled(token=None)  # nothing enrolled
     srv.TRUSTED_PROXIES = {"testclient"}
     client = TestClient(srv.app)
-    # Local still works
-    r_local = client.post("/chat", json={"message": "hi"}, headers={"X-Forwarded-For": "127.0.0.1"})
+    # Direct local still works (no proxy headers)
+    r_local = client.post("/chat", json={"message": "hi"})
     assert r_local.status_code not in (401, 403)
     # Remote fails (no enrolled token to match)
     r_remote = client.post(
@@ -169,15 +169,14 @@ def test_xff_trusted_from_trusted_proxy(enrolled):
     assert _get_client_ip(request, x_forwarded_for="203.0.113.42") == "203.0.113.42"
 
 
-def test_xff_spoof_via_testclient_treated_local(enrolled):
-    """TestClient peer is 'testclient'; with empty TRUSTED_PROXIES, a spoofed
-    remote XFF is ignored and the request is treated as local (no auth)."""
+def test_xff_proxied_request_requires_auth_even_with_empty_trusted_proxies(enrolled):
+    """P0-06: Same-host tunnels arrive from loopback with empty TRUSTED_PROXIES;
+    any proxy forwarding header MUST force bearer authentication."""
     enrolled(token="test-token")
     srv.TRUSTED_PROXIES = set()
     client = TestClient(srv.app)
     r = client.post("/chat", json={"message": "hi"}, headers={"X-Forwarded-For": "203.0.113.42"})
-    assert r.status_code != 401
-    assert r.status_code != 403
+    assert r.status_code == 401
 
 
 # ── Token expiry ─────────────────────────────────────────────────────────
@@ -220,6 +219,6 @@ def test_no_backend_returns_503_not_500(enrolled, monkeypatch):
     monkeypatch.setattr(srv, "_get_memory", lambda: None)
 
     client = TestClient(srv.app)
-    r = client.post("/chat", json={"message": "hi"}, headers={"X-Forwarded-For": "127.0.0.1"})
+    r = client.post("/chat", json={"message": "hi"})
     assert r.status_code == 503
     assert "No LLM backend" in r.json()["detail"]

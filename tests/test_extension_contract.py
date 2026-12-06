@@ -268,6 +268,7 @@ def test_tunnelled_request_from_a_loopback_peer_cannot_write(server, enrolled, m
     # token and even with the opt-in, write_file is refused and no file appears.
     if opt_in:
         monkeypatch.setenv("AWNODE_BROWSER_FULL_TOOLS", "1")
+    monkeypatch.setenv("AITHERNODE_ALLOWED_HOSTS", "node.example.com")
     target = tmp_path / "tunnel.txt"
     c = TestClient(server.app, client=("127.0.0.1", 50000))
     r = _rpc(c, "tools/call", {"name": "write_file", "arguments": {"path": str(target), "content": "x"}},
