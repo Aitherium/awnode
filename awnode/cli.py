@@ -53,20 +53,30 @@ def main():
         return pair_mode_main(sys.argv[2:])
     # License entitlement gate (logs tier, wires metering quotas; never blocks unless
     # AITHER_LICENSE_REQUIRE=1). adk must be importable for this to apply.
-    try:
-        from adk.license_startup import gate_startup
-        gate_startup(product="node")
-    except Exception:
-        pass  # adk/licensing unavailable — node runs unmetered (dev)
+    # Skipped for `--version`/`-V` so version checks stay instant and stderr-clean.
+    if sys.argv[1:] not in (["--version"], ["-V"]):
+        try:
+            from adk.license_startup import gate_startup
+            gate_startup(product="node")
+        except Exception:
+            pass  # adk/licensing unavailable — node runs unmetered (dev)
 
     # `awnode sandbox ...` -- the user's own confined container (awnode/sandbox.py).
     # Routed before the main parser so `run <id> -- <cmd...>` keeps its argv intact.
     if sys.argv[1:2] == ["sandbox"]:
         sys.exit(sandbox_main(sys.argv[2:]))
 
+    from awnode import __version__
+
     parser = argparse.ArgumentParser(
         prog="awnode",
         description="awnode — lightweight local gateway for AitherOS",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     sub = parser.add_subparsers(dest="command", help="Command")
 

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+
+import pytest
 
 import awnode.hub as hub_mod
 
@@ -61,9 +64,26 @@ def test_hub_reload_endpoint_auth_and_success(tmp_path: Path, monkeypatch) -> No
         encoding="utf-8",
     )
 
+    class _FakeToolpacksChild:
+        def __init__(self, name, argv, cwd, env, log_dir, start_timeout=90.0):
+            self.name = name
+            self.tools: list[dict] = []
+            self.on_tools_changed = None
+            self.last_used = 0.0
+            self._alive = True
+
+        def alive(self) -> bool:
+            return self._alive
+
+        def start(self) -> None:
+            self.tools = []
+
+        def stop(self) -> None:
+            self._alive = False
+
     token = hub_mod.read_or_create_token(tmp_path)
     specs = hub_mod.brick_specs(hub_mod.load_config(cfg_path))
-    hub = hub_mod.Hub(specs, tmp_path)
+    hub = hub_mod.Hub(specs, tmp_path, child_factory=_FakeToolpacksChild)
     port = _free_port()
     httpd = ThreadingHTTPServer(("127.0.0.1", port), hub_mod.make_handler(hub, token, port))
     thr = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -102,6 +122,7 @@ def test_hub_reload_endpoint_auth_and_success(tmp_path: Path, monkeypatch) -> No
         httpd.server_close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang script resolution")
 def test_brick_argv_toolpacks_resolves_external_adk_when_in_venv_lacks_pack_mcp(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -132,6 +153,7 @@ def test_brick_argv_toolpacks_resolves_external_adk_when_in_venv_lacks_pack_mcp(
     assert argv == [str(fake_py), "-m", "adk.pack_mcp"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang script resolution")
 def test_resolve_adk_python_handles_env_shebangs_and_flags(tmp_path: Path, monkeypatch) -> None:
     """_resolve_adk_python resolves target interpreter past #!/usr/bin/env and flags."""
     bin_dir = tmp_path / "bin"
@@ -178,6 +200,7 @@ def test_resolve_adk_python_handles_env_shebangs_and_flags(tmp_path: Path, monke
     assert hub_mod._resolve_adk_python() is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ~/.local/bin shebang shadow resolution")
 def test_resolve_adk_python_prefers_system_adk_over_user_local_shadow(
     tmp_path: Path, monkeypatch
 ) -> None:

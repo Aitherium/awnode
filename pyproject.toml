@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 # [project.scripts]). The old `aithernode` distribution name is kept resolving by
 # the redirect stub in `packaging/aithernode-stub/`.
 name = "awnode"
-version = "0.3.7"
+version = "1.0.0"
 description = "awnode — lightweight local gateway for AitherOS"
 readme = "README.md"
 requires-python = ">=3.10"
