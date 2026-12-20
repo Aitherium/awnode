@@ -902,3 +902,42 @@ async def test_cli_status_and_doctor_display_local_bridge_oauth_and_cloud_lanes(
         cloud_custom_srv.shutdown()
         cloud_custom_srv.server_close()
 
+
+def test_v1_models_preserves_upstream_model_metadata(isolated_server, monkeypatch):
+    """Clients like awsh rely on max_model_len / context_length / meta.n_ctx from /v1/models
+    to engage small-context compact prompt mode when routed through awnode (:8090 -> :8000)."""
+    aithercore_entry = {
+        "id": "aitherbits-4b-v3-omni",
+        "object": "model",
+        "owned_by": "aitherium-awzeal",
+        "max_model_len": 4096,
+        "context_length": 4096,
+        "context_window": 4096,
+        "input_modalities": ["text", "image"],
+        "capabilities": {"vision": True, "audio": False},
+        "meta": {"n_ctx": 4096, "gguf": "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf"},
+        "unrelated_internal_field": "dropped",
+    }
+    srv, base, _ = _start_stub_server(models=[aithercore_entry])
+    try:
+        monkeypatch.setattr(isolated_server, "AITHERCORE_URL", base)
+        with TestClient(isolated_server.app, client=("127.0.0.1", 50000)) as client:
+            r = client.get("/v1/models")
+            assert r.status_code == 200
+            data = r.json()["data"]
+            assert len(data) == 1
+            entry = data[0]
+            assert entry["id"] == "aitherbits-4b-v3-omni"
+            assert entry["owned_by"] == "aithercore"
+            assert entry["max_model_len"] == 4096
+            assert entry["context_length"] == 4096
+            assert entry["context_window"] == 4096
+            assert entry["input_modalities"] == ["text", "image"]
+            assert entry["capabilities"] == {"vision": True, "audio": False}
+            assert entry["meta"] == {"n_ctx": 4096, "gguf": "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf"}
+            assert "unrelated_internal_field" not in entry
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+

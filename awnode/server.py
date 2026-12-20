@@ -2453,6 +2453,16 @@ async def openai_chat_completions(request: Request):
         )
 
 
+_MODEL_METADATA_FIELDS = (
+    "max_model_len",
+    "context_length",
+    "context_window",
+    "meta",
+    "capabilities",
+    "input_modalities",
+)
+
+
 @app.get("/v1/models", dependencies=[Depends(_require_node_owner_or_extension)])
 async def openai_models(request: Request):
     """Aggregate models across available OpenAI-compatible backends."""
@@ -2503,7 +2513,15 @@ async def openai_models(request: Request):
                     mid = entry.get("id") or entry.get("name") or entry.get("model")
                     if mid and mid not in seen:
                         seen.add(mid)
-                        models.append({"id": mid, "object": "model", "owned_by": backend})
+                        item: Dict[str, Any] = {
+                            "id": mid,
+                            "object": "model",
+                            "owned_by": backend,
+                        }
+                        for field in _MODEL_METADATA_FIELDS:
+                            if field in entry and entry[field] is not None:
+                                item[field] = entry[field]
+                        models.append(item)
                         if backend == "custom":
                             custom_added += 1
             except (httpx.HTTPError, ValueError):
