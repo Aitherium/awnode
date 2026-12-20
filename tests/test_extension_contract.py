@@ -40,7 +40,10 @@ def server(monkeypatch, tmp_path):
 
     monkeypatch.setattr(srv, "_probe", _nothing)
     monkeypatch.setattr(srv, "_probe_openai", _nothing_openai)
-    for flag in ("genesis", "vllm", "llamacpp", "bonsai", "lmstudio", "cloud", "custom"):
+    for flag in (
+        "genesis", "vllm", "aithercore", "llamacpp", "bonsai",
+        "lmstudio", "local_bridge", "config_inference", "cloud", "custom",
+    ):
         monkeypatch.setattr(srv._state, flag, False)
     shared = tmp_path / "shared"
     shared.mkdir()

@@ -55,6 +55,14 @@ _DEFAULT_SERVICES: Dict[str, str] = {
     "browser": os.environ.get("AITHER_BROWSER_URL", "https://127.0.0.1:8132"),
     # Genesis via its nginx LB — plain HTTP on the host (documented exception)
     "genesis": os.environ.get("AITHER_URL", "http://127.0.0.1:8001"),
+    # AitherCore / AitherBits local inference container (:8000) — OpenAI-compatible /v1
+    "aithercore": os.environ.get("AITHERCORE_URL", "http://127.0.0.1:8000"),
+    # Local Antigravity / Google AI Ultra OAuth multi-protocol bridge (:8287)
+    "local-bridge": os.environ.get(
+        "AITHER_LOCAL_BRIDGE_URL",
+        f"http://{os.environ.get('AITHER_LOCAL_BRIDGE_HOST', '127.0.0.1')}:"
+        f"{os.environ.get('AITHER_LOCAL_BRIDGE_PORT', '8287')}",
+    ),
     # Bonsai-27B llama.cpp server (PrismML fork) — OpenAI-compatible /v1
     "bonsai": os.environ.get("AITHER_BONSAI_URL", "http://127.0.0.1:8092"),
     # llama.cpp llama-server — generic local OpenAI-compatible model host
@@ -251,9 +259,14 @@ async def proxy(service: str, path: str, request: Request):
     body = await request.body()
     headers = _request_headers(request)
 
+    from ._backends import DEFAULT_BACKEND_TIMEOUT, parse_timeout
+
+    read_timeout = parse_timeout(
+        os.environ.get("AITHERNODE_BACKEND_TIMEOUT", ""), DEFAULT_BACKEND_TIMEOUT
+    )
     client = httpx.AsyncClient(
         verify=_verify(),
-        timeout=httpx.Timeout(connect=5.0, read=300.0, write=60.0, pool=5.0),
+        timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=60.0, pool=5.0),
     )
     try:
         upstream_req = client.build_request(

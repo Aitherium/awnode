@@ -31,6 +31,20 @@ from pydantic import BaseModel
 
 from awnode import __version__
 from awnode import aithernet_presence
+from awnode._backends import (
+    DEFAULT_AITHERCORE_URL,
+    DEFAULT_BACKEND_TIMEOUT,
+    default_local_bridge_url as _default_local_bridge_url,
+    is_bridge_model as _is_bridge_model,
+    is_cloud_url as _is_cloud_url,
+    is_self_url as _is_self_url_on_port,
+    openai_endpoint as _openai_endpoint,
+    parse_port as _parse_port,
+    parse_timeout as _parse_backend_timeout,
+    read_config_inference_url as _read_config_inference_url,
+    same_endpoint as _same_endpoint,
+    strip_v1_suffix as _strip_v1_suffix,
+)
 from awnode.sync import get_sync_client, API_KEY as SYNC_API_KEY
 from awnode.license import get_license_manager
 from awnode.proxy import router as proxy_router
@@ -41,6 +55,12 @@ logger = logging.getLogger("awnode")
 
 GENESIS_URL = os.environ.get("AITHER_URL", "http://localhost:8001")
 VLLM_URL = os.environ.get("AITHER_VLLM_URL", os.environ.get("VLLM_URL", "http://localhost:8120"))
+# AitherCore / AitherBits local container (`ghcr.io/aitherium/aithercore:cpu` or
+# `:latest`) exposes OpenAI-compatible `/v1/models` and `/v1/chat/completions` on :8000.
+AITHERCORE_URL = os.environ.get(
+    "AITHERCORE_URL",
+    os.environ.get("AITHERNODE_AITHERCORE_URL", DEFAULT_AITHERCORE_URL),
+)
 LLAMACPP_URL = os.environ.get("LLAMACPP_URL", "http://localhost:8200")
 # Bonsai-27B llama.cpp server (PrismML fork). Host-published port of the
 # in-fleet Bonsai serving container is 8092; standalone installs can point this
@@ -51,6 +71,8 @@ BONSAI_MODEL = os.environ.get("AITHER_BONSAI_MODEL", "bonsai-27b")
 # and listens on :1234 by default. Probed by the same `/v1/models == 200` rule as
 # vLLM/llama.cpp, so an unrelated service on :1234 is never mistaken for it.
 LMSTUDIO_URL = os.environ.get("AITHERNODE_LMSTUDIO_URL", os.environ.get("LMSTUDIO_URL", "http://127.0.0.1:1234"))
+# Local Antigravity / Google AI Ultra OAuth multi-protocol bridge (:8287).
+LOCAL_BRIDGE_URL = _default_local_bridge_url()
 # ── BRING YOUR OWN BACKEND ───────────────────────────────────────────
 # Any OpenAI-compatible server the OPERATOR configured: their OpenAI account, a
 # Together/Fireworks endpoint, a vLLM on another box. Until now awnode's backend
@@ -71,6 +93,11 @@ NODE_BIND_HOST = os.environ.get("AITHERNODE_BIND_HOST", "127.0.0.1")
 API_KEY = os.environ.get("AITHER_API_KEY", "")
 MODE = os.environ.get("AITHERNODE_MODE", "auto")  # auto, local, cloud, standalone
 VLLM_MODEL = os.environ.get("VLLM_SERVED_MODEL", os.environ.get("AITHER_DEFAULT_MODEL", ""))
+# Upstream chat/inference read timeout (seconds). 4-vCPU local CPU models regularly
+# take >120s on agent turns; align with proxy.py and /v1/chat/completions (300s default).
+BACKEND_TIMEOUT = _parse_backend_timeout(
+    os.environ.get("AITHERNODE_BACKEND_TIMEOUT", ""), DEFAULT_BACKEND_TIMEOUT
+)
 
 # Trusted proxies for /chat remote-auth: only consult X-Forwarded-For when the
 # DIRECT peer is one of these IPs (default empty = never trust XFF). Prevents a
@@ -113,15 +140,47 @@ AITHERNODE_FS_ROOT = Path(os.environ.get("AITHERNODE_FS_ROOT", str(_get_default_
 
 # ── Backend detection ───────────────────────────────────────────────
 
-def _openai_endpoint(base: str, suffix: str) -> str:
-    """Join an OpenAI-compatible base URL with a '/v1/...' suffix without doubling '/v1'."""
-    clean = (base or "").strip().rstrip("/")
-    sfx = suffix if suffix.startswith("/") else f"/{suffix}"
-    if clean.endswith("/v1") and sfx.startswith("/v1/"):
-        return f"{clean}{sfx[3:]}"
-    if clean.endswith("/v1") and sfx == "/v1":
-        return clean
-    return f"{clean}{sfx}"
+def _effective_node_port() -> int:
+    """Active listening port for self-probe avoidance."""
+    raw = os.environ.get("AITHERNODE_PORT", "").strip()
+    if raw:
+        return _parse_port(raw, NODE_PORT)
+    return NODE_PORT
+
+
+def _is_self_url(url: str) -> bool:
+    """True if `url` points to awnode's own listening port on loopback."""
+    return _is_self_url_on_port(url, _effective_node_port())
+
+
+def _backend_timeout() -> float:
+    """Effective upstream inference timeout (seconds); reads AITHERNODE_BACKEND_TIMEOUT dynamically."""
+    raw = os.environ.get("AITHERNODE_BACKEND_TIMEOUT", "").strip()
+    if raw:
+        return _parse_backend_timeout(raw, BACKEND_TIMEOUT)
+    return BACKEND_TIMEOUT
+
+
+def _configured_inference_url() -> str:
+    """Return `~/.aither/config.json`'s `inference_url` when distinct, non-self, and non-cloud."""
+    raw = _read_config_inference_url()
+    if not raw:
+        return ""
+    if _is_self_url(raw) or _is_cloud_url(raw, ELYSIUM_URL):
+        return ""
+    if _CUSTOM["base_url"] and _same_endpoint(raw, _CUSTOM["base_url"]):
+        return ""
+    for builtin in (
+        VLLM_URL,
+        AITHERCORE_URL,
+        LLAMACPP_URL,
+        BONSAI_URL,
+        LMSTUDIO_URL,
+        LOCAL_BRIDGE_URL,
+    ):
+        if _same_endpoint(raw, builtin):
+            return ""
+    return raw
 
 
 async def _probe(
@@ -133,6 +192,25 @@ async def _probe(
         async with httpx.AsyncClient(timeout=3.0) as c:
             r = await c.get(f"{url.rstrip('/')}{path}", headers=headers or None)
             return r.status_code == 200
+    except Exception:
+        return False
+
+
+_DEFAULT_PROBE = _probe
+
+
+async def _probe_accepts_auth_challenge(url: str, path: str) -> bool:
+    """True when an auth-gated OpenAI-compatible cloud endpoint answers 200/401/403.
+
+    Used ONLY for an operator-configured custom backend (`AITHERNODE_CUSTOM_BACKEND_URL`
+    or `PUT /config`) when no server-stored API key is configured, so callers can
+    forward their own cloud API key or Google AI Ultra OAuth bearer per request.
+    """
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=3.0) as c:
+            r = await c.get(f"{url.rstrip('/')}{path}")
+            return r.status_code in (200, 401, 403)
     except Exception:
         return False
 
@@ -153,7 +231,23 @@ async def _probe_openai(url: str) -> bool:
     hdrs = _custom_auth_headers(clean)
     if hdrs and "headers" in inspect.signature(_probe).parameters:
         return await _probe(clean, path, headers=hdrs)
-    return await _probe(clean, path)
+    if await _probe(clean, path):
+        return True
+    if (
+        _CUSTOM["base_url"]
+        and clean == _CUSTOM["base_url"].rstrip("/")
+        and not _CUSTOM["api_key"]
+        and _probe is _DEFAULT_PROBE
+    ):
+        return await _probe_accepts_auth_challenge(clean, path)
+    return False
+
+
+async def _probe_local_openai(url: str) -> bool:
+    """Probe a local OpenAI-compatible backend while refusing to self-probe awnode's port."""
+    if not url or _is_self_url(url):
+        return False
+    return await _probe_openai(url)
 
 
 # The live custom-backend config. A module-level dict rather than a BackendState
@@ -218,13 +312,72 @@ def _custom_auth_headers(base: str) -> Dict[str, str]:
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
+def _is_node_auth_token(auth_header: str) -> bool:
+    """True when `auth_header` carries one of THIS node's own auth secrets.
+
+    Those credentials authenticate a caller TO awnode (enrolled bearer token,
+    AWNODE_API_KEY, AITHER_MCP_KEY) and must NEVER be forwarded upstream to a
+    third-party cloud API.
+    """
+    import hmac
+
+    raw = (auth_header or "").strip()
+    token = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
+    if not token:
+        return False
+    for secret in (
+        _get_enrolled_bearer_token(),
+        os.environ.get("AWNODE_API_KEY", "").strip(),
+        os.environ.get("AITHER_MCP_KEY", "").strip(),
+    ):
+        if secret and hmac.compare_digest(token.encode(), secret.encode()):
+            return True
+    return False
+
+
+def _upstream_auth_headers(
+    base: str, caller_authorization: Optional[str] = None
+) -> Dict[str, str]:
+    """Auth headers for an upstream inference call.
+
+    - Operator's custom backend (`_CUSTOM['base_url']`):
+      * Uses `_CUSTOM['api_key']` when configured on the node (never sent elsewhere).
+      * When `_CUSTOM['api_key']` is unset, preserves the caller's `Authorization`
+        header (cloud API key or Google AI Ultra OAuth bearer) ONLY if `base` passes
+        `_is_safe_custom_base` and the token is not one of this node's own secrets.
+    - Elysium cloud backend: sends `API_KEY` when set, and omits `Authorization`
+      entirely for anonymous free-tier requests.
+    - All local backends: no auth headers.
+    """
+    hdrs = _custom_auth_headers(base)
+    if hdrs:
+        return hdrs
+    if (
+        base
+        and _CUSTOM["base_url"]
+        and base.rstrip("/") == _CUSTOM["base_url"].rstrip("/")
+        and not _CUSTOM["api_key"]
+        and _is_safe_custom_base(base)
+    ):
+        auth = (caller_authorization or "").strip()
+        if auth and not _is_node_auth_token(auth):
+            return {"Authorization": auth}
+    if base and ELYSIUM_URL and _strip_v1_suffix(base) == _strip_v1_suffix(ELYSIUM_URL):
+        return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+    return {}
+
+
 class BackendState:
     """Tracks which backends are available."""
     genesis: bool = False
     vllm: bool = False
+    aithercore: bool = False
     llamacpp: bool = False
     bonsai: bool = False
     lmstudio: bool = False
+    local_bridge: bool = False
+    config_inference: bool = False
+    config_inference_url: str = ""
     cloud: bool = False
     custom: bool = False
     mode: str = "standalone"
@@ -234,14 +387,42 @@ class BackendState:
         # one (`/v1/models == 200`, never `/health`) — a configured URL that does not
         # answer must not be reported as a backend, or the node advertises a rung that
         # 503s every turn.
-        self.custom = bool(_CUSTOM["base_url"]) and await _probe_openai(_CUSTOM["base_url"])
-        self.genesis = await _probe(GENESIS_URL)
-        self.vllm = await _probe_openai(VLLM_URL)
-        self.llamacpp = await _probe_openai(LLAMACPP_URL)
-        self.bonsai = await _probe_openai(BONSAI_URL)
-        self.lmstudio = await _probe_openai(LMSTUDIO_URL)
-        if API_KEY:
-            self.cloud = await _probe(ELYSIUM_URL)
+        self.custom = (
+            bool(_CUSTOM["base_url"])
+            and not _is_self_url(_CUSTOM["base_url"])
+            and await _probe_openai(_CUSTOM["base_url"])
+        )
+        self.genesis = (not _is_self_url(GENESIS_URL)) and await _probe(GENESIS_URL)
+        self.vllm = await _probe_local_openai(VLLM_URL)
+        self.aithercore = await _probe_local_openai(AITHERCORE_URL)
+        self.llamacpp = await _probe_local_openai(LLAMACPP_URL)
+        self.bonsai = await _probe_local_openai(BONSAI_URL)
+        self.lmstudio = await _probe_local_openai(LMSTUDIO_URL)
+        self.local_bridge = await _probe_local_openai(LOCAL_BRIDGE_URL)
+        cfg_url = _configured_inference_url()
+        self.config_inference_url = cfg_url
+        self.config_inference = bool(cfg_url) and await _probe_local_openai(cfg_url)
+
+        has_local_or_custom = (
+            self.custom
+            or self.genesis
+            or self.vllm
+            or self.aithercore
+            or self.llamacpp
+            or self.bonsai
+            or self.lmstudio
+            or self.local_bridge
+            or self.config_inference
+        )
+        # Elysium serves anonymous free-tier inference at /v1 even without AITHER_API_KEY.
+        # Probe it when cloud is explicitly requested, when an API key is configured,
+        # or as an auto-fallback when no local/custom backend answered (never in --local).
+        if MODE == "local":
+            self.cloud = False
+        elif MODE == "cloud" or API_KEY or not has_local_or_custom:
+            self.cloud = await _probe(_strip_v1_suffix(ELYSIUM_URL))
+        else:
+            self.cloud = False
 
         # A backend the OPERATOR configured outranks everything we auto-detect, in
         # every mode that is not explicitly "cloud". Anything else is a silent
@@ -256,19 +437,27 @@ class BackendState:
                 self.mode = "genesis"
             elif self.vllm:
                 self.mode = "vllm"
+            elif self.aithercore:
+                self.mode = "aithercore"
             elif self.llamacpp:
                 self.mode = "llamacpp"
             elif self.bonsai:
                 self.mode = "bonsai"
             elif self.lmstudio:
                 self.mode = "lmstudio"
+            elif self.local_bridge:
+                self.mode = "local_bridge"
+            elif self.config_inference:
+                self.mode = "config_inference"
             else:
                 self.mode = "standalone"
-        else:  # auto — prefer genesis > vllm > llamacpp > bonsai > lmstudio > cloud
+        else:  # auto — prefer genesis > vllm > aithercore > llamacpp > bonsai > lmstudio > local_bridge > config_inference > cloud
             if self.genesis:
                 self.mode = "genesis"
             elif self.vllm:
                 self.mode = "vllm"
+            elif self.aithercore:
+                self.mode = "aithercore"
             elif self.llamacpp:
                 self.mode = "llamacpp"
             elif self.bonsai:
@@ -277,7 +466,11 @@ class BackendState:
                 # The owner started LM Studio's server on purpose; it outranks the
                 # cloud fallback like every other local OpenAI-compatible rung.
                 self.mode = "lmstudio"
-            elif self.cloud and API_KEY:
+            elif self.local_bridge:
+                self.mode = "local_bridge"
+            elif self.config_inference:
+                self.mode = "config_inference"
+            elif self.cloud:
                 self.mode = "cloud"
             else:
                 self.mode = "standalone"
@@ -341,16 +534,25 @@ async def lifespan(app: FastAPI):
     _seed_custom_from_disk()
     await _state.refresh()
     logger.info(f"awnode started -- mode: {_state.mode}")
-    logger.info(f"  Genesis:  {'UP' if _state.genesis else 'DOWN'}")
-    logger.info(f"  vLLM:     {'UP' if _state.vllm else 'DOWN'} ({VLLM_URL})")
-    logger.info(f"  llama.cpp:{'UP' if _state.llamacpp else 'DOWN'} ({LLAMACPP_URL})")
-    logger.info(f"  Bonsai:   {'UP' if _state.bonsai else 'DOWN'} ({BONSAI_URL})")
-    logger.info(f"  LM Studio:{'UP' if _state.lmstudio else 'DOWN'} ({LMSTUDIO_URL})")
-    logger.info(f"  Cloud:    {'UP' if _state.cloud else 'DOWN'}")
+    logger.info(f"  Genesis:     {'UP' if _state.genesis else 'DOWN'}")
+    logger.info(f"  AitherCore:  {'UP' if _state.aithercore else 'DOWN'} ({AITHERCORE_URL})")
+    logger.info(f"  vLLM:        {'UP' if _state.vllm else 'DOWN'} ({VLLM_URL})")
+    logger.info(f"  llama.cpp:   {'UP' if _state.llamacpp else 'DOWN'} ({LLAMACPP_URL})")
+    logger.info(f"  Bonsai:      {'UP' if _state.bonsai else 'DOWN'} ({BONSAI_URL})")
+    logger.info(f"  LM Studio:   {'UP' if _state.lmstudio else 'DOWN'} ({LMSTUDIO_URL})")
+    logger.info(f"  LocalBridge: {'UP' if _state.local_bridge else 'DOWN'} ({LOCAL_BRIDGE_URL})")
+    if _state.config_inference_url:
+        logger.info(
+            f"  Config:      {'UP' if _state.config_inference else 'DOWN'} ({_state.config_inference_url})"
+        )
+    logger.info(
+        f"  Cloud:       {'UP' if _state.cloud else 'DOWN'} ({ELYSIUM_URL}"
+        f"{'' if API_KEY else ', anonymous free-tier'})"
+    )
     if _CUSTOM["base_url"]:
         # Shape, never the key -- `_custom_summary()` is the only thing allowed here.
         logger.info(
-            f"  Custom:   {'UP' if _state.custom else 'DOWN'} ({_custom_summary()})"
+            f"  Custom:      {'UP' if _state.custom else 'DOWN'} ({_custom_summary()})"
         )
     logger.info(f"  MCP FS Root: {AITHERNODE_FS_ROOT.resolve()} (override with AITHERNODE_FS_ROOT)")
 
@@ -556,9 +758,12 @@ class NodeStatus(BaseModel):
     mode: str = ""
     genesis: bool = False
     vllm: bool = False
+    aithercore: bool = False
     llamacpp: bool = False
     bonsai: bool = False
     lmstudio: bool = False
+    local_bridge: bool = False
+    config_inference: bool = False
     cloud: bool = False
     custom: bool = False
     version: str = __version__
@@ -615,9 +820,12 @@ async def status():
         mode=_state.mode,
         genesis=_state.genesis,
         vllm=_state.vllm,
+        aithercore=_state.aithercore,
         llamacpp=_state.llamacpp,
         bonsai=_state.bonsai,
         lmstudio=_state.lmstudio,
+        local_bridge=_state.local_bridge,
+        config_inference=_state.config_inference,
         cloud=_state.cloud,
         custom=_state.custom,
         fleet_host=_fleet_host_summary(),
@@ -829,8 +1037,9 @@ async def chat(
     via = "unknown"
 
     try:
+        upstream_timeout = _backend_timeout()
         if _state.mode == "genesis":
-            async with httpx.AsyncClient(timeout=120.0) as c:
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
                 headers = {}
                 if API_KEY:
                     headers["Authorization"] = f"Bearer {API_KEY}"
@@ -848,7 +1057,7 @@ async def chat(
 
         elif _state.mode == "vllm":
             # Direct vLLM — OpenAI-compatible API (no Genesis pipeline)
-            async with httpx.AsyncClient(timeout=120.0) as c:
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
                 model = req.model or VLLM_MODEL or "default"
                 payload = {
                     "model": model, "messages": messages, "max_tokens": 4096, "stream": False,
@@ -872,9 +1081,34 @@ async def chat(
                 model_used = data.get("model", model)
                 via = "vllm-direct"
 
+        elif _state.mode == "aithercore":
+            # AitherCore / AitherBits local container (:8000) — OpenAI-compatible /v1
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
+                model = req.model or await _resolve_backend_model(AITHERCORE_URL, "auto")
+                payload = {"model": model, "messages": messages, "max_tokens": 4096, "stream": False}
+                try:
+                    r = await c.post(
+                        _openai_endpoint(AITHERCORE_URL, "/v1/chat/completions"), json=payload
+                    )
+                except httpx.HTTPError as e:
+                    raise HTTPException(502, f"AitherCore backend error: {e}") from e
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"AitherCore backend returned HTTP {r.status_code}")
+                data = r.json()
+                if data.get("choices"):
+                    response_text = data["choices"][0].get("message", {}).get("content", "")
+                usage = data.get("usage", {}) or {}
+                tokens_info = {
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                }
+                model_used = data.get("model", model)
+                via = "aithercore-direct"
+
         elif _state.mode == "llamacpp":
             # llama.cpp server exposes OpenAI-compatible /v1/chat/completions
-            async with httpx.AsyncClient(timeout=120.0) as c:
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
                 model = req.model or "default"
                 payload = {
                     "model": model, "messages": messages, "max_tokens": 4096, "stream": False,
@@ -901,7 +1135,7 @@ async def chat(
         elif _state.mode == "bonsai":
             # Bonsai-27B via the PrismML llama.cpp fork — OpenAI-compatible /v1.
             # Reasoning model: give it token budget for <think> or content is empty.
-            async with httpx.AsyncClient(timeout=120.0) as c:
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
                 model = req.model or BONSAI_MODEL
                 payload = {
                     "model": model, "messages": messages, "max_tokens": 4096, "stream": False,
@@ -926,7 +1160,7 @@ async def chat(
             # LM Studio speaks plain OpenAI chat-completions. No chat_template_kwargs:
             # it serves whatever model the owner loaded in its UI, and "auto" makes it
             # pick that loaded model rather than 404 on a name it does not have.
-            async with httpx.AsyncClient(timeout=120.0) as c:
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
                 model = req.model or await _resolve_backend_model(LMSTUDIO_URL, "auto")
                 payload = {"model": model, "messages": messages, "max_tokens": 4096, "stream": False}
                 r = await c.post(
@@ -944,19 +1178,73 @@ async def chat(
                 model_used = data.get("model", model)
                 via = "lmstudio-direct"
 
+        elif _state.mode == "local_bridge":
+            # Local Antigravity / Google AI Ultra OAuth bridge (:8287) — OpenAI-compatible /v1
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
+                model = req.model or await _resolve_backend_model(LOCAL_BRIDGE_URL, "auto")
+                payload = {"model": model, "messages": messages, "max_tokens": 4096, "stream": False}
+                try:
+                    r = await c.post(
+                        _openai_endpoint(LOCAL_BRIDGE_URL, "/v1/chat/completions"), json=payload
+                    )
+                except httpx.HTTPError as e:
+                    raise HTTPException(502, f"LocalBridge backend error: {e}") from e
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"LocalBridge backend returned HTTP {r.status_code}")
+                data = r.json()
+                if data.get("choices"):
+                    response_text = data["choices"][0].get("message", {}).get("content", "")
+                usage = data.get("usage", {}) or {}
+                tokens_info = {
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                }
+                model_used = data.get("model", model)
+                via = "local-bridge"
+
+        elif _state.mode == "config_inference":
+            base = _state.config_inference_url
+            if not base:
+                raise HTTPException(503, "Configured inference_url is not available.")
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
+                model = req.model or await _resolve_backend_model(base, "auto")
+                payload = {"model": model, "messages": messages, "max_tokens": 4096, "stream": False}
+                try:
+                    r = await c.post(
+                        _openai_endpoint(base, "/v1/chat/completions"), json=payload
+                    )
+                except httpx.HTTPError as e:
+                    raise HTTPException(502, f"Configured backend error: {e}") from e
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"Configured backend returned HTTP {r.status_code}")
+                data = r.json()
+                if data.get("choices"):
+                    response_text = data["choices"][0].get("message", {}).get("content", "")
+                usage = data.get("usage", {}) or {}
+                tokens_info = {
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                }
+                model_used = data.get("model", model)
+                via = "config-direct"
+
         elif _state.mode == "custom":
             base = _CUSTOM["base_url"]
             if not base:
                 raise HTTPException(503, "Custom backend URL is not configured.")
-            async with httpx.AsyncClient(timeout=120.0) as c:
-                model = await _resolve_backend_model(base, req.model or "auto")
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
+                model = await _resolve_backend_model(
+                    base, req.model or "auto", caller_authorization=authorization
+                )
                 payload = {
                     "model": model,
                     "messages": messages,
                     "max_tokens": 4096,
                     "stream": False,
                 }
-                headers = _custom_auth_headers(base)
+                headers = _upstream_auth_headers(base, caller_authorization=authorization)
                 try:
                     r = await c.post(
                         _openai_endpoint(base, "/v1/chat/completions"),
@@ -983,23 +1271,58 @@ async def chat(
                 via = "custom-direct"
 
         elif _state.mode == "cloud":
-            async with httpx.AsyncClient(timeout=120.0) as c:
-                headers = {"Authorization": f"Bearer {API_KEY}"}
-                payload = {
-                    "message": req.message,
-                    "conversation_id": conversation_id,
-                    "model": req.model,
-                    "stream": False,
-                }
-                r = await c.post(f"{ELYSIUM_URL}/api/chat", json=payload, headers=headers)
-                data = r.json()
-                response_text = data.get("response", data.get("content", ""))
-                model_used = data.get("model_used", "cloud")
-                via = "cloud-proxy"
+            async with httpx.AsyncClient(timeout=upstream_timeout) as c:
+                if API_KEY:
+                    headers = {"Authorization": f"Bearer {API_KEY}"}
+                    payload = {
+                        "message": req.message,
+                        "conversation_id": conversation_id,
+                        "model": req.model,
+                        "stream": False,
+                    }
+                    r = await c.post(
+                        f"{_strip_v1_suffix(ELYSIUM_URL)}/api/chat", json=payload, headers=headers
+                    )
+                    data = r.json()
+                    response_text = data.get("response", data.get("content", ""))
+                    model_used = data.get("model_used", "cloud")
+                    via = "cloud-proxy"
+                else:
+                    # Anonymous free-tier Elysium: `/api/chat` requires a bearer token,
+                    # whereas `/v1/chat/completions` serves free-tier models anonymously.
+                    model = await _resolve_backend_model(ELYSIUM_URL, req.model or "auto")
+                    if model.lower() in _UNPINNED_MODELS:
+                        model = "aitherbits-4b-v2"
+                    payload = {
+                        "model": model,
+                        "messages": messages,
+                        "max_tokens": 4096,
+                        "stream": False,
+                    }
+                    try:
+                        r = await c.post(
+                            _openai_endpoint(ELYSIUM_URL, "/v1/chat/completions"),
+                            json=payload,
+                        )
+                    except httpx.HTTPError as e:
+                        raise HTTPException(502, f"Elysium backend error: {e}") from e
+                    if r.status_code >= 400:
+                        raise HTTPException(502, f"Elysium backend returned HTTP {r.status_code}")
+                    data = r.json()
+                    if data.get("choices"):
+                        response_text = data["choices"][0].get("message", {}).get("content", "")
+                    usage = data.get("usage", {}) or {}
+                    tokens_info = {
+                        "prompt_tokens": usage.get("prompt_tokens", 0),
+                        "completion_tokens": usage.get("completion_tokens", 0),
+                        "total_tokens": usage.get("total_tokens", 0),
+                    }
+                    model_used = data.get("model", model)
+                    via = "cloud-proxy"
 
         else:
-            raise HTTPException(503, "No LLM backend available. Start a llama.cpp server "
-                                     "(llama-server) or connect to Elysium.")
+            raise HTTPException(503, "No LLM backend available. Start AitherCore / llama.cpp "
+                                     "or ensure Elysium is reachable.")
 
         # Persist the turn (user + assistant) after a successful generation.
         if memory and response_text:
@@ -1269,13 +1592,14 @@ def _node_registry() -> dict:
 
 def _node_mcp_mode():
     """Map the node's backend mode to the MCP scope model: a reachable Genesis (or
-    any local backend) = LOCAL (platform tools allowed), cloud = CLOUD, else
-    STANDALONE (shell-local only)."""
+    any local backend) = LOCAL (platform tools allowed), authenticated cloud = CLOUD,
+    else STANDALONE (shell-local only)."""
     from awnode.mcp_server import RuntimeMode
-    if (_state.genesis or _state.vllm or _state.llamacpp or _state.bonsai
-            or _state.lmstudio):
+    if (_state.genesis or _state.vllm or _state.aithercore or _state.llamacpp
+            or _state.bonsai or _state.lmstudio or _state.local_bridge
+            or _state.config_inference):
         return RuntimeMode.LOCAL
-    if _state.cloud:
+    if _state.cloud and API_KEY:
         return RuntimeMode.CLOUD
     return RuntimeMode.STANDALONE
 
@@ -1975,6 +2299,8 @@ async def portal_redirect():
 
 def _openai_backend_for(model: str) -> Optional[str]:
     m = (model or "").lower()
+    if MODE == "cloud":
+        return ELYSIUM_URL if _state.cloud else None
     # THE OPERATOR'S OWN BACKEND IS RUNG 0. Checked before the model-name special case
     # as well: someone who configured a backend configured it for every turn, and a
     # browser that asks for "bonsai" by habit should not be the thing that silently
@@ -1984,21 +2310,35 @@ def _openai_backend_for(model: str) -> Optional[str]:
         return _CUSTOM["base_url"]
     if m.startswith("bonsai"):
         return BONSAI_URL if _state.bonsai else None
+    # Cloud/OAuth/Antigravity model prefixes route to local-bridge (:8287) when
+    # running, even alongside a local small-model server like AitherCore (:8000).
+    if _state.local_bridge and _is_bridge_model(m):
+        return LOCAL_BRIDGE_URL
     if _state.vllm:
         return VLLM_URL
+    if _state.aithercore:
+        return AITHERCORE_URL
     if _state.llamacpp:
         return LLAMACPP_URL
     if _state.bonsai:
         return BONSAI_URL
     if _state.lmstudio:
         return LMSTUDIO_URL
+    if _state.local_bridge:
+        return LOCAL_BRIDGE_URL
+    if _state.config_inference and _state.config_inference_url:
+        return _state.config_inference_url
+    if MODE != "local" and _state.cloud:
+        return ELYSIUM_URL
     return None
 
 
 _UNPINNED_MODELS = {"", "auto", "default"}
 
 
-async def _resolve_backend_model(base: str, model: str) -> str:
+async def _resolve_backend_model(
+    base: str, model: str, caller_authorization: Optional[str] = None
+) -> str:
     """Rewrite unpinned model names ('auto') to what the backend actually serves.
 
     The Awconnect extension sends model="auto" in node tier; vLLM and
@@ -2019,13 +2359,22 @@ async def _resolve_backend_model(base: str, model: str) -> str:
         async with httpx.AsyncClient(timeout=5.0) as c:
             r = await c.get(
                 _openai_endpoint(base, "/v1/models"),
-                headers=_custom_auth_headers(base),
+                headers=_upstream_auth_headers(base, caller_authorization=caller_authorization),
             )
             data = r.json().get("data") or []
             if data:
+                for entry in data:
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("accessible", True)
+                        and entry.get("id")
+                    ):
+                        return entry["id"]
                 return data[0].get("id") or model
     except (httpx.HTTPError, ValueError):
         pass
+    if base and ELYSIUM_URL and _strip_v1_suffix(base) == _strip_v1_suffix(ELYSIUM_URL):
+        return "aitherbits-4b-v2"
     return model
 
 
@@ -2040,6 +2389,7 @@ async def openai_chat_completions(request: Request):
     if not isinstance(payload, dict):
         raise HTTPException(400, "body must be a JSON object")
 
+    caller_auth = request.headers.get("authorization")
     model = str(payload.get("model") or "")
     base = _openai_backend_for(model)
     if not base:
@@ -2049,19 +2399,26 @@ async def openai_chat_completions(request: Request):
         raise HTTPException(
             503,
             "no OpenAI-compatible backend available "
-            "(start the Bonsai llama.cpp server, vLLM, or LM Studio)",
+            "(start AitherCore, local-bridge, Bonsai/llama.cpp, vLLM, LM Studio, or ensure Elysium is reachable)",
         )
     if base == BONSAI_URL and not model.lower().startswith("bonsai"):
         # llama.cpp serves exactly one model; normalize the name for it
         payload["model"] = BONSAI_MODEL
     else:
-        payload["model"] = await _resolve_backend_model(base, model)
+        payload["model"] = await _resolve_backend_model(
+            base, model, caller_authorization=caller_auth
+        )
 
     url = _openai_endpoint(base, "/v1/chat/completions")
-    # Empty for every backend but the operator's own (see `_custom_auth_headers`).
-    up_headers = _custom_auth_headers(base)
+    # Custom key (or safe caller Authorization when custom key is unset) goes ONLY to
+    # the operator's custom host; Elysium gets API_KEY when set and no Authorization
+    # header in anonymous free-tier mode; local backends get none.
+    up_headers = _upstream_auth_headers(base, caller_authorization=caller_auth)
+    read_timeout = _backend_timeout()
     if bool(payload.get("stream")):
-        client = httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=300.0, write=60.0, pool=5.0))
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=60.0, pool=5.0)
+        )
         try:
             upstream = await client.send(
                 client.build_request("POST", url, json=payload, headers=up_headers), stream=True
@@ -2084,7 +2441,7 @@ async def openai_chat_completions(request: Request):
             media_type=upstream.headers.get("content-type", "text/event-stream"),
         )
 
-    async with httpx.AsyncClient(timeout=300.0) as c:
+    async with httpx.AsyncClient(timeout=read_timeout) as c:
         try:
             r = await c.post(url, json=payload, headers=up_headers)
         except httpx.HTTPError as e:
@@ -2097,23 +2454,36 @@ async def openai_chat_completions(request: Request):
 
 
 @app.get("/v1/models", dependencies=[Depends(_require_node_owner_or_extension)])
-async def openai_models():
-    """Aggregate models across local OpenAI-compatible backends."""
+async def openai_models(request: Request):
+    """Aggregate models across available OpenAI-compatible backends."""
     import httpx
 
+    caller_auth = request.headers.get("authorization")
     models = []
     seen = set()
     backends = []
-    if _state.custom and _CUSTOM["base_url"]:
-        backends.append(("custom", _CUSTOM["base_url"]))
-    if _state.bonsai:
-        backends.append(("bonsai", BONSAI_URL))
-    if _state.vllm:
-        backends.append(("vllm", VLLM_URL))
-    if _state.llamacpp:
-        backends.append(("llamacpp", LLAMACPP_URL))
-    if _state.lmstudio:
-        backends.append(("lmstudio", LMSTUDIO_URL))
+    if MODE == "cloud":
+        if _state.cloud:
+            backends.append(("cloud", ELYSIUM_URL))
+    else:
+        if _state.custom and _CUSTOM["base_url"]:
+            backends.append(("custom", _CUSTOM["base_url"]))
+        if _state.bonsai:
+            backends.append(("bonsai", BONSAI_URL))
+        if _state.vllm:
+            backends.append(("vllm", VLLM_URL))
+        if _state.aithercore:
+            backends.append(("aithercore", AITHERCORE_URL))
+        if _state.llamacpp:
+            backends.append(("llamacpp", LLAMACPP_URL))
+        if _state.lmstudio:
+            backends.append(("lmstudio", LMSTUDIO_URL))
+        if _state.local_bridge:
+            backends.append(("local-bridge", LOCAL_BRIDGE_URL))
+        if _state.config_inference and _state.config_inference_url:
+            backends.append(("config", _state.config_inference_url))
+        if not backends and MODE != "local" and _state.cloud:
+            backends.append(("cloud", ELYSIUM_URL))
 
     custom_added = 0
     async with httpx.AsyncClient(timeout=5.0) as c:
@@ -2121,11 +2491,15 @@ async def openai_models():
             try:
                 r = await c.get(
                     _openai_endpoint(base, "/v1/models"),
-                    headers=_custom_auth_headers(base),
+                    headers=_upstream_auth_headers(base, caller_authorization=caller_auth),
                 )
                 if r.status_code != 200:
                     continue
                 for entry in (r.json().get("data") or r.json().get("models") or []):
+                    if not isinstance(entry, dict):
+                        continue
+                    if backend == "cloud" and not API_KEY and entry.get("accessible") is False:
+                        continue
                     mid = entry.get("id") or entry.get("name") or entry.get("model")
                     if mid and mid not in seen:
                         seen.add(mid)

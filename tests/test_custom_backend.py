@@ -495,7 +495,10 @@ def test_custom_backend_v1_suffix_and_auth_gated_probe(server, monkeypatch):
         # Restore real _probe / _probe_openai, but point other local backends at unused port 1
         # so refresh() never hits external network.
         importlib.reload(server)
-        for attr in ("GENESIS_URL", "VLLM_URL", "LLAMACPP_URL", "BONSAI_URL", "LMSTUDIO_URL"):
+        for attr in (
+            "GENESIS_URL", "VLLM_URL", "AITHERCORE_URL", "LLAMACPP_URL",
+            "BONSAI_URL", "LMSTUDIO_URL", "LOCAL_BRIDGE_URL", "ELYSIUM_URL",
+        ):
             monkeypatch.setattr(server, attr, "http://127.0.0.1:1")
         monkeypatch.setattr(server, "API_KEY", "")
         monkeypatch.setattr(server, "_get_memory", lambda: None)

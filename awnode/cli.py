@@ -77,6 +77,8 @@ def main():
     start_p.add_argument("--cloud", action="store_true", help="Force cloud mode (Elysium)")
     start_p.add_argument("--local", action="store_true", help="Force local mode (no cloud)")
     start_p.add_argument("--vllm-url", type=str, help="vLLM URL (default: http://localhost:8120)")
+    start_p.add_argument("--aithercore-url", type=str, help="AitherCore/AitherBits URL (default: http://127.0.0.1:8000)")
+    start_p.add_argument("--local-bridge-url", type=str, help="Local Antigravity/OAuth bridge URL (default: http://127.0.0.1:8287)")
     start_p.add_argument("--llamacpp-url", type=str, help="llama.cpp server URL (default: http://localhost:8200)")
     start_p.add_argument("--genesis-url", type=str, help="Genesis URL (default: http://localhost:8001)")
 
@@ -251,6 +253,10 @@ def main():
             os.environ["AITHERNODE_MODE"] = "local"
         if args.vllm_url:
             os.environ["AITHER_VLLM_URL"] = args.vllm_url
+        if args.aithercore_url:
+            os.environ["AITHERCORE_URL"] = args.aithercore_url
+        if args.local_bridge_url:
+            os.environ["AITHER_LOCAL_BRIDGE_URL"] = args.local_bridge_url
         if args.llamacpp_url:
             os.environ["LLAMACPP_URL"] = args.llamacpp_url
         if args.genesis_url:
@@ -498,7 +504,7 @@ async def _doctor(*, emit_json: bool = False, timeout: float = 3.0) -> int:
     else:
         record("api_key", "warn", "AITHER_API_KEY not set — paid features will be locked")
 
-    # 4. Portal token (from `aithershell login` / `aither login`)
+    # 4. Portal token (from `awnode login` / `adk login`)
     if portal_token.exists():
         try:
             size = portal_token.stat().st_size
@@ -506,31 +512,93 @@ async def _doctor(*, emit_json: bool = False, timeout: float = 3.0) -> int:
         except Exception as e:
             record("portal_token", "warn", str(e))
     else:
-        record("portal_token", "warn", "no portal token — run `aithershell login`")
+        record("portal_token", "warn", "no portal token — run `awnode login`")
 
-    # 5. Backend reachability
-    backends = {
-        "genesis": os.environ.get("AITHER_URL", "http://localhost:8001"),
-        "vllm": os.environ.get("AITHER_VLLM_URL", "http://localhost:8120"),
-        "llamacpp": os.environ.get("LLAMACPP_URL", "http://localhost:8200"),
-        # LM Studio has no /health; its OpenAI-compatible /v1/models is the liveness surface.
-        "lmstudio": os.environ.get(
-            "AITHERNODE_LMSTUDIO_URL", os.environ.get("LMSTUDIO_URL", "http://127.0.0.1:1234")
+    # 5. Backend reachability across Local, Bridge / OAuth, and Cloud lanes
+    from awnode._backends import (
+        DEFAULT_AITHERCORE_URL,
+        DEFAULT_ELYSIUM_URL,
+        default_local_bridge_url,
+        is_safe_custom_base,
+        openai_endpoint,
+        strip_v1_suffix,
+    )
+
+    google_oauth_file = aither_home / "google_ai_plan_auth.json"
+    if google_oauth_file.exists():
+        record("google_oauth", "ok", f"Google AI Plan / Ultra OAuth configured ({google_oauth_file})", lane="bridge")
+    else:
+        record(
+            "google_oauth",
+            "warn",
+            "not configured — run `adk auth google-ai-plan` or `awsh auth add google-ai-ultra`",
+            lane="bridge",
+        )
+
+    custom_url = os.environ.get("AITHERNODE_CUSTOM_BACKEND_URL", "").strip().rstrip("/")
+    custom_key = os.environ.get("AITHERNODE_CUSTOM_BACKEND_API_KEY", "").strip()
+    elysium_url = os.environ.get("AITHER_CLOUD_URL", DEFAULT_ELYSIUM_URL)
+
+    # (name, url, probe_kind, lane)
+    backends = [
+        ("genesis", os.environ.get("AITHER_URL", "http://localhost:8001"), "health", "local"),
+        (
+            "aithercore",
+            os.environ.get(
+                "AITHERCORE_URL",
+                os.environ.get("AITHERNODE_AITHERCORE_URL", DEFAULT_AITHERCORE_URL),
+            ),
+            "openai",
+            "local",
         ),
-        "gateway": os.environ.get("AITHER_CLOUD_URL", "https://gateway.aitherium.com"),
-    }
+        ("vllm", os.environ.get("AITHER_VLLM_URL", "http://localhost:8120"), "openai", "local"),
+        ("llamacpp", os.environ.get("LLAMACPP_URL", "http://localhost:8200"), "openai", "local"),
+        # LM Studio has no /health; its OpenAI-compatible /v1/models is the liveness surface.
+        (
+            "lmstudio",
+            os.environ.get(
+                "AITHERNODE_LMSTUDIO_URL", os.environ.get("LMSTUDIO_URL", "http://127.0.0.1:1234")
+            ),
+            "openai",
+            "local",
+        ),
+        ("local_bridge", default_local_bridge_url(), "openai", "bridge"),
+        ("elysium", elysium_url, "health", "cloud"),
+        ("gateway", os.environ.get("AITHER_CLOUD_URL", "https://gateway.aitherium.com"), "health", "cloud"),
+    ]
+    if custom_url:
+        backends.append(("custom_backend", custom_url, "custom", "cloud"))
+
     async with httpx.AsyncClient(timeout=timeout) as client:
-        for name, url in backends.items():
-            health_path = {"lmstudio": "/v1/models"}.get(name, "/health")
+        for name, url, kind, lane in backends:
+            if kind in ("openai", "custom"):
+                target = openai_endpoint(url, "/v1/models")
+            else:
+                target = f"{strip_v1_suffix(url)}/health"
+            headers = (
+                {"Authorization": f"Bearer {custom_key}"}
+                if (kind == "custom" and custom_key and is_safe_custom_base(url))
+                else None
+            )
             try:
-                r = await client.get(url.rstrip("/") + health_path)
-                if r.status_code < 500:
-                    record(name, "ok", f"{url} ({r.status_code})")
+                r = await client.get(target, headers=headers)
+                if kind == "custom" and not custom_key and r.status_code in (401, 403):
+                    record(
+                        name,
+                        "ok",
+                        f"{url} (auth-gated — preserves caller Authorization)",
+                        lane=lane,
+                    )
+                elif r.status_code < 500:
+                    note = ""
+                    if name == "elysium" and r.status_code == 200 and not api_key:
+                        note = " — anonymous free-tier available"
+                    record(name, "ok", f"{url} ({r.status_code}){note}", lane=lane)
                 else:
-                    record(name, "warn", f"{url} -> {r.status_code}")
+                    record(name, "warn", f"{url} -> {r.status_code}", lane=lane)
             except Exception as e:
-                # gateway/vllm/llamacpp unreachable is a warn (not everyone runs them)
-                record(name, "warn", f"{url} unreachable: {type(e).__name__}")
+                # Optional backends unreachable is a warn (not everyone runs all of them)
+                record(name, "warn", f"{url} unreachable: {type(e).__name__}", lane=lane)
 
     # Compute exit code
     fail = report["summary"].get("fail", 0)
@@ -546,9 +614,24 @@ async def _doctor(*, emit_json: bool = False, timeout: float = 3.0) -> int:
         print(f"AITHER_HOME: {aither_home}")
         print()
         glyph = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]"}
-        for name, info in report["checks"].items():
-            print(f"  {glyph.get(info['status'], '[?]   ')} {name:<16} {info['detail']}")
-        print()
+        lane_titles = [
+            (None, "Environment & Auth"),
+            ("local", "Local Inference Lane"),
+            ("bridge", "Bridge / OAuth Lane (Antigravity / Google AI Ultra)"),
+            ("cloud", "Cloud API & Elysium Lane"),
+        ]
+        for lane_key, title in lane_titles:
+            items = [
+                (name, info)
+                for name, info in report["checks"].items()
+                if info.get("lane") == lane_key
+            ]
+            if not items:
+                continue
+            print(f"{title}:")
+            for name, info in items:
+                print(f"  {glyph.get(info['status'], '[?]   ')} {name:<16} {info['detail']}")
+            print()
         s = report["summary"]
         print(f"Summary: {s.get('ok',0)} ok, {s.get('warn',0)} warn, {s.get('fail',0)} fail")
         if exit_code == 0:
@@ -562,28 +645,141 @@ async def _doctor(*, emit_json: bool = False, timeout: float = 3.0) -> int:
 
 
 async def _status():
-    """Check backend availability."""
+    """Check backend availability across Local, Bridge / OAuth, and Cloud lanes."""
     import httpx
+    from pathlib import Path
+    from awnode._backends import (
+        DEFAULT_AITHERCORE_URL,
+        DEFAULT_ELYSIUM_URL,
+        default_local_bridge_url,
+        is_safe_custom_base,
+        is_self_url,
+        openai_endpoint,
+        parse_port,
+        read_config_inference_url,
+        same_endpoint,
+        strip_v1_suffix,
+    )
 
-    checks = {
-        "Genesis": os.environ.get("AITHER_URL", "http://localhost:8001"),
-        "vLLM": os.environ.get("AITHER_VLLM_URL", os.environ.get("VLLM_URL", "http://localhost:8120")),
-        "llama.cpp": os.environ.get("LLAMACPP_URL", "http://localhost:8200"),
-        "Elysium": "https://mcp.aitherium.com",
-    }
+    aither_home = Path(os.environ.get("AITHER_HOME", str(Path.home() / ".aither")))
+    node_port = parse_port(os.environ.get("AITHERNODE_PORT", ""), 8090)
+    elysium_url = os.environ.get("AITHER_CLOUD_URL", DEFAULT_ELYSIUM_URL)
+    bridge_url = default_local_bridge_url()
+    api_key = os.environ.get("AITHER_API_KEY", "").strip()
+    custom_url = os.environ.get("AITHERNODE_CUSTOM_BACKEND_URL", "").strip().rstrip("/")
+    custom_key = os.environ.get("AITHERNODE_CUSTOM_BACKEND_API_KEY", "").strip()
+
+    local_checks = [
+        ("Genesis", os.environ.get("AITHER_URL", "http://localhost:8001"), "health"),
+        (
+            "AitherCore",
+            os.environ.get(
+                "AITHERCORE_URL",
+                os.environ.get("AITHERNODE_AITHERCORE_URL", DEFAULT_AITHERCORE_URL),
+            ),
+            "openai",
+        ),
+        (
+            "vLLM",
+            os.environ.get("AITHER_VLLM_URL", os.environ.get("VLLM_URL", "http://localhost:8120")),
+            "openai",
+        ),
+        ("llama.cpp", os.environ.get("LLAMACPP_URL", "http://localhost:8200"), "openai"),
+        ("Bonsai", os.environ.get("AITHER_BONSAI_URL", "http://localhost:8092"), "openai"),
+        (
+            "LM Studio",
+            os.environ.get(
+                "AITHERNODE_LMSTUDIO_URL", os.environ.get("LMSTUDIO_URL", "http://127.0.0.1:1234")
+            ),
+            "openai",
+        ),
+    ]
+
+    cfg_url = read_config_inference_url()
+    if cfg_url:
+        already_listed = (
+            any(same_endpoint(cfg_url, u) for _, u, _ in local_checks)
+            or same_endpoint(cfg_url, bridge_url)
+            or same_endpoint(cfg_url, elysium_url)
+        )
+        if is_self_url(cfg_url, node_port):
+            local_checks.append(("Config", cfg_url, "self"))
+        elif not already_listed:
+            local_checks.append(("Config", cfg_url, "openai"))
+
+    bridge_checks = [
+        ("LocalBridge", bridge_url, "openai"),
+    ]
+    cloud_checks = [
+        ("Elysium", elysium_url, "elysium"),
+    ]
+    if custom_url:
+        cloud_checks.append(("Custom", custom_url, "custom"))
+
+    async def _probe_row(name: str, url: str, kind: str) -> str:
+        if kind == "self" or (kind == "openai" and is_self_url(url, node_port)):
+            return f"SKIPPED (awnode port {node_port})"
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as c:
+                if kind in ("openai", "custom"):
+                    target = openai_endpoint(url, "/v1/models")
+                else:
+                    target = f"{strip_v1_suffix(url)}/health"
+                headers = (
+                    {"Authorization": f"Bearer {custom_key}"}
+                    if (kind == "custom" and custom_key and is_safe_custom_base(url))
+                    else None
+                )
+                r = await c.get(target, headers=headers)
+                if kind == "custom" and not custom_key and r.status_code in (401, 403):
+                    return "UP (auth required — forwards caller key)"
+                if r.status_code == 200:
+                    if kind in ("openai", "custom"):
+                        model_ids = []
+                        try:
+                            body = r.json()
+                            items = body.get("data") or body.get("models") or []
+                            model_ids = [
+                                str(m.get("id") or m.get("name") or m.get("model"))
+                                for m in items
+                                if isinstance(m, dict)
+                                and (m.get("id") or m.get("name") or m.get("model"))
+                            ]
+                        except Exception:
+                            model_ids = []
+                        return f"UP ({', '.join(model_ids[:3])})" if model_ids else "UP"
+                    if kind == "elysium":
+                        return "UP (API key)" if api_key else "UP (anonymous free-tier)"
+                    return "UP"
+                return f"HTTP {r.status_code}"
+        except Exception:
+            return "DOWN"
 
     print("awnode Backend Status")
     print("=" * 40)
-    for name, url in checks.items():
-        try:
-            async with httpx.AsyncClient(timeout=3.0) as c:
-                health_path = "/health"
-                r = await c.get(f"{url.rstrip('/')}{health_path}")
-                status = "UP" if r.status_code == 200 else f"HTTP {r.status_code}"
-        except Exception:
-            status = "DOWN"
-        icon = "+" if status == "UP" else "-"
-        print(f"  [{icon}] {name:12s} {url:40s} {status}")
+
+    print("Local:")
+    for name, url, kind in local_checks:
+        st = await _probe_row(name, url, kind)
+        icon = "+" if st == "UP" or st.startswith("UP ") else "-"
+        print(f"  [{icon}] {name:12s} {url:40s} {st}")
+
+    print("\nBridge / OAuth:")
+    for name, url, kind in bridge_checks:
+        st = await _probe_row(name, url, kind)
+        icon = "+" if st == "UP" or st.startswith("UP ") else "-"
+        print(f"  [{icon}] {name:12s} {url:40s} {st}")
+    google_oauth_file = aither_home / "google_ai_plan_auth.json"
+    if google_oauth_file.exists():
+        print(f"  [+] {'Google OAuth':12s} {str(google_oauth_file):40s} CONFIGURED")
+    else:
+        print(f"  [-] {'Google OAuth':12s} {'not configured':40s} run `adk auth google-ai-plan`")
+
+    print("\nCloud:")
+    for name, url, kind in cloud_checks:
+        st = await _probe_row(name, url, kind)
+        icon = "+" if st == "UP" or st.startswith("UP ") else "-"
+        print(f"  [{icon}] {name:12s} {url:40s} {st}")
 
     # Enrollment: a dead or expiring token is the most common silent failure (sync,
     # register and heartbeat all 401), so say it here in plain words.
@@ -602,13 +798,21 @@ async def _status():
         pass
 
     # Check for running Node
+    node_running = False
     try:
         async with httpx.AsyncClient(timeout=2.0) as c:
-            r = await c.get("http://localhost:8090/status")
+            r = await c.get(f"http://localhost:{node_port}/status")
             if r.status_code == 200:
                 data = r.json()
-                print(f"\nNode running on port {data.get('port', 8090)} — mode: {data.get('mode', '?')}")
+                if isinstance(data, dict) and "mode" in data:
+                    node_running = True
+                    print(
+                        f"\nNode running on port {data.get('port', node_port)} "
+                        f"— mode: {data.get('mode', '?')}"
+                    )
     except Exception:
+        pass
+    if not node_running:
         print("\nNode not running. Start with: awnode start")
 
 
