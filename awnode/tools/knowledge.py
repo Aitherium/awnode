@@ -9,7 +9,7 @@ When Genesis is available, queries can be routed to the full memory graph.
 import json
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 _DB_PATH = Path(os.environ.get("AITHER_HOME", str(Path.home() / ".aither"))) / "knowledge.db"
@@ -47,7 +47,7 @@ async def add_knowledge(
     confidence: float = 1.0,
 ) -> str:
     """Add a knowledge triple (subject-predicate-object) to the local knowledge graph."""
-    now = datetime.utcnow().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     db = _get_db()
     try:
         # Avoid exact duplicates

@@ -18,7 +18,7 @@ import logging
 import os
 import platform
 import subprocess
-from dataclasses import dataclass, asdict, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -147,11 +147,11 @@ class EndpointInfo:
                 except Exception:
                     continue
 
-        # vLLM
-        vllm_url = os.environ.get("AITHER_VLLM_URL", "http://localhost:8120")
+        # vLLM — probe /v1/models (never bare /health) matching server.py
+        vllm_url = os.environ.get("AITHER_VLLM_URL", "http://localhost:8120").rstrip("/")
         try:
             async with httpx.AsyncClient(timeout=3.0) as c:
-                r = await c.get(f"{vllm_url}/health")
+                r = await c.get(f"{vllm_url}/v1/models")
                 self.vllm_available = r.status_code == 200
         except Exception:
             self.vllm_available = False
@@ -289,9 +289,22 @@ class WorkspaceSyncClient:
         # BYO key is the second secret in here, not the first; chmod'ing on the way past
         # fixes both. Done before the content is written (O_CREAT with mode 0o600) so
         # there is no window in which the bytes exist at the default umask.
-        fd = os.open(SYNC_STATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f, indent=2)
+        tmp_file = SYNC_STATE_FILE.with_name(f".{SYNC_STATE_FILE.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            try:
+                os.chmod(tmp_file, 0o600)
+            except OSError as exc:
+                logger.debug("could not chmod %s to 0600: %s", tmp_file, exc)
+            os.replace(tmp_file, SYNC_STATE_FILE)
+        except BaseException:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         try:
             os.chmod(SYNC_STATE_FILE, 0o600)   # tighten a pre-existing looser file
         except OSError as exc:

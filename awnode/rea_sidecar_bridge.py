@@ -120,6 +120,20 @@ def _refusal(req_id, reason: str) -> dict:
                        "content": [{"type": "text", "text": "REA policy refusal: " + reason}]}}
 
 
+def _sidecar_ssl_context() -> ssl.SSLContext:
+    """Strict TLS context honoring the AitherNet internal CA bundle when present."""
+    from pathlib import Path
+
+    for candidate in (
+        os.environ.get("AITHER_CA_BUNDLE", "").strip(),
+        str(Path.home() / ".aither" / "ca.pem"),
+        "/etc/aither/ca.pem",
+    ):
+        if candidate and Path(candidate).is_file():
+            return ssl.create_default_context(cafile=candidate)
+    return ssl.create_default_context()
+
+
 def forward(url: str, message: dict, timeout: float = 960.0) -> dict:
     """POST one JSON-RPC message to the sidecar over https with the shared bearer.
     Raises ValueError (handled by serve) when the URL is plaintext or no bearer is set."""
@@ -132,7 +146,7 @@ def forward(url: str, message: dict, timeout: float = 960.0) -> dict:
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "Accept": "application/json",
         "Authorization": "Bearer " + token})
-    ctx = ssl.create_default_context()
+    ctx = _sidecar_ssl_context()
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:  # noqa: S310 — fixed internal URL
         return json.loads(resp.read().decode("utf-8") or "{}")
 
@@ -149,8 +163,12 @@ def serve(url: str, policy=None, stdin=None, stdout=None) -> int:
             msg = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(msg, dict):
+            continue
         method = msg.get("method", "")
         params = msg.get("params") or {}
+        if not isinstance(params, dict):
+            params = {}
         req_id = msg.get("id")
         allowed, reason = local_gate(policy, method, params)
         if not allowed:

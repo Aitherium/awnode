@@ -10,7 +10,7 @@ import json
 import logging
 import os
 
-GENESIS_URL = os.environ.get("AITHER_URL", "http://localhost:8001")
+GENESIS_URL = os.environ.get("AITHER_GENESIS_URL", os.environ.get("AITHER_URL", "http://localhost:8001"))
 
 # Default embedding models by backend
 _LOCAL_EMBED_MODEL = "nomic-embed-text"
@@ -75,7 +75,6 @@ async def generate_embedding(text: str, model: str = "auto") -> str:
 
 async def similarity(text_a: str, text_b: str, model: str = "auto") -> str:
     """Compute cosine similarity between two texts using embeddings."""
-    import httpx
 
     result_a = json.loads(await generate_embedding(text_a, model))
     if "error" in result_a:

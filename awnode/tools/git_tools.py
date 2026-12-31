@@ -16,7 +16,6 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -244,6 +243,8 @@ def git_create_branch(
     """
     clean_name = re.sub(r"[^a-zA-Z0-9_-]", "-", branch_name.lower())
     clean_name = re.sub(r"-+", "-", clean_name).strip("-")
+    if not clean_name:
+        return json.dumps({"success": False, "error": "Invalid branch_name: no alphanumeric characters"})
 
     valid_types = {"feature", "patch", "fix", "hotfix", "chore", "docs"}
     if branch_type not in valid_types:
@@ -285,8 +286,10 @@ def git_add(
     if all_changes:
         args = ["add", "-A"]
     elif paths:
-        path_list = [p.strip() for p in paths.split(",")]
-        args = ["add"] + path_list
+        path_list = [p.strip() for p in paths.split(",") if p.strip()]
+        if not path_list:
+            return json.dumps({"error": "Specify paths or set all_changes=True"})
+        args = ["add", "--"] + path_list
     else:
         return json.dumps({"error": "Specify paths or set all_changes=True"})
 
@@ -353,6 +356,13 @@ def git_branch(branch_name: str = "") -> str:
         code, stdout, _ = _run_git("branch", "--show-current")
         return json.dumps({
             "current": stdout.strip() if code == 0 else "unknown",
+        })
+
+    if branch_name.startswith("-"):
+        return json.dumps({
+            "success": False,
+            "branch": branch_name,
+            "error": "Invalid branch name: cannot start with '-'",
         })
 
     code, stdout, stderr = _run_git("checkout", branch_name)

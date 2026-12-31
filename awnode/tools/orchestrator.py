@@ -11,16 +11,21 @@ import logging
 import os
 import uuid
 
-GENESIS_URL = os.environ.get("AITHER_URL", "http://localhost:8001")
+GENESIS_URL = os.environ.get("AITHER_GENESIS_URL", os.environ.get("AITHER_URL", "http://localhost:8001"))
 API_KEY = os.environ.get("AITHER_API_KEY", "")
 
 
 async def _genesis_available() -> bool:
     """Quick probe for Genesis."""
     import httpx
+
+    from awnode.tools._http import _ca_verify, _is_mcp_gateway
+
+    if _is_mcp_gateway(GENESIS_URL):
+        return False
     try:
-        async with httpx.AsyncClient(timeout=3.0) as c:
-            r = await c.get(f"{GENESIS_URL}/health")
+        async with httpx.AsyncClient(timeout=3.0, verify=_ca_verify()) as c:
+            r = await c.get(f"{GENESIS_URL.rstrip('/')}/health")
             return r.status_code == 200
     except (httpx.HTTPError, OSError, RuntimeError):
         return False

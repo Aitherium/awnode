@@ -39,7 +39,7 @@ logger = logging.getLogger("awnode")
 
 # ── Configuration ───────────────────────────────────────────────────
 
-GENESIS_URL = os.environ.get("AITHER_URL", "http://localhost:8001")
+GENESIS_URL = os.environ.get("AITHER_GENESIS_URL", os.environ.get("AITHER_URL", "http://localhost:8001"))
 VLLM_URL = os.environ.get("AITHER_VLLM_URL", os.environ.get("VLLM_URL", "http://localhost:8120"))
 LLAMACPP_URL = os.environ.get("LLAMACPP_URL", "http://localhost:8200")
 _LLAMACPP_EXPLICIT = bool(os.environ.get("LLAMACPP_URL"))

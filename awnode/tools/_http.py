@@ -19,7 +19,6 @@ Usage::
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from typing import Any, Dict, Optional
@@ -86,6 +85,41 @@ def fmt_http_error(resp: httpx.Response, context: str = "") -> Dict[str, Any]:
 # Core request helper
 # ---------------------------------------------------------------------------
 
+def _ca_verify() -> "str | bool":
+    """TLS verification material for internal-CA HTTPS upstreams (never False)."""
+    from pathlib import Path
+
+    for candidate in (
+        os.environ.get("AITHER_CA_BUNDLE", "").strip(),
+        str(Path.home() / ".aither" / "ca.pem"),
+        "/etc/aither/ca.pem",
+    ):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return True
+
+
+def _is_mcp_gateway(url: str) -> bool:
+    """True if ``url`` points at an MCP-only gateway rather than AitherGenesis."""
+    try:
+        from adk.control_plane import names_mcp_gateway
+
+        return bool(names_mcp_gateway(url))
+    except Exception:  # noqa: BLE001
+        pass
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit((url or "").strip())
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return False
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return port == 8182
+    return host in ("mcp.aitherium.com", "gateway.aitherium.com")
+
+
 async def _async_request(
     method: str,
     url: str,
@@ -109,7 +143,7 @@ async def _async_request(
         Parsed JSON response on success, or an error dict on failure.
     """
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, verify=_ca_verify()) as client:
             kwargs: Dict[str, Any] = {}
             if json_body is not None:
                 kwargs["json"] = json_body
@@ -148,8 +182,16 @@ async def genesis_get(
     Returns:
         Parsed JSON response or error dict.
     """
+    base = GENESIS_URL.rstrip("/")
+    if _is_mcp_gateway(base):
+        return {
+            "error": (
+                f"Genesis URL {base!r} points at an MCP-only gateway, not AitherGenesis. "
+                "Set AITHER_GENESIS_URL to your Genesis base."
+            )
+        }
     return await _async_request(
-        "GET", f"{GENESIS_URL}{endpoint}",
+        "GET", f"{base}{endpoint}",
         timeout=timeout,
         context=f"Genesis GET {endpoint}",
     )
@@ -170,8 +212,16 @@ async def genesis_post(
     Returns:
         Parsed JSON response or error dict.
     """
+    base = GENESIS_URL.rstrip("/")
+    if _is_mcp_gateway(base):
+        return {
+            "error": (
+                f"Genesis URL {base!r} points at an MCP-only gateway, not AitherGenesis. "
+                "Set AITHER_GENESIS_URL to your Genesis base."
+            )
+        }
     return await _async_request(
-        "POST", f"{GENESIS_URL}{endpoint}",
+        "POST", f"{base}{endpoint}",
         json_body=payload,
         timeout=timeout,
         context=f"Genesis POST {endpoint}",

@@ -54,7 +54,7 @@ _DEFAULT_SERVICES: Dict[str, str] = {
     # AitherBrowser — Playwright automation / capture / crawl (perception layer)
     "browser": os.environ.get("AITHER_BROWSER_URL", "https://127.0.0.1:8132"),
     # Genesis via its nginx LB — plain HTTP on the host (documented exception)
-    "genesis": os.environ.get("AITHER_URL", "http://127.0.0.1:8001"),
+    "genesis": os.environ.get("AITHER_GENESIS_URL", os.environ.get("AITHER_URL", "http://127.0.0.1:8001")),
     # Bonsai-27B llama.cpp server (PrismML fork) — OpenAI-compatible /v1
     "bonsai": os.environ.get("AITHER_BONSAI_URL", "http://127.0.0.1:8092"),
     # llama.cpp llama-server — generic local OpenAI-compatible model host

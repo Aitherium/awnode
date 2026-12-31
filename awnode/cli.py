@@ -293,6 +293,7 @@ def main():
         if args.llamacpp_url:
             os.environ["LLAMACPP_URL"] = args.llamacpp_url
         if args.genesis_url:
+            os.environ["AITHER_GENESIS_URL"] = args.genesis_url
             os.environ["AITHER_URL"] = args.genesis_url
         os.environ["AITHERNODE_PORT"] = str(args.port)
         os.environ["AITHERNODE_BIND_HOST"] = str(args.host)  # the startup bind warning reads this env

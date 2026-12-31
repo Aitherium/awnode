@@ -7,13 +7,13 @@ When Genesis is available, proxies to the full ContextPipeline.
 """
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict
 
 # Session-scoped context store (resets on process restart)
 _context: Dict[str, str] = {}
 _topic: str = ""
-_session_start: str = datetime.utcnow().isoformat()
+_session_start: str = datetime.now(timezone.utc).isoformat()
 
 
 async def get_context(topic: str = "") -> str:

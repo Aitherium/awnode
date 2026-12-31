@@ -9,7 +9,7 @@ When Genesis is available, also syncs to Spirit/WorkingMemory.
 import json
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 _DB_PATH = Path(os.environ.get("AITHER_HOME", str(Path.home() / ".aither"))) / "memory.db"
@@ -33,7 +33,7 @@ def _get_db() -> sqlite3.Connection:
 
 async def remember(key: str, value: str, category: str = "") -> str:
     """Store a memory for later recall. Persists across sessions."""
-    now = datetime.utcnow().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     db = _get_db()
     try:
         db.execute(

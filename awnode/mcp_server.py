@@ -90,11 +90,67 @@ def _bearer_ok(auth_header: str, key: str) -> bool:
     return bool(token) and hmac.compare_digest(token, key)
 
 
+_MCP_GATEWAY_HOSTS = frozenset({"mcp.aitherium.com", "gateway.aitherium.com"})
+_MCP_GATEWAY_LOCAL_PORT = 8182
+
+
+def _names_mcp_gateway(url: str) -> bool:
+    """True when ``url`` names an MCP-only gateway rather than AitherGenesis.
+
+    Mirrors ``adk.control_plane.names_mcp_gateway`` so pointing ``AITHER_GENESIS_URL``
+    or ``AITHER_URL`` at ``mcp.aitherium.com``, ``gateway.aitherium.com``, or loopback
+    ``:8182`` never tricks ``detect_mode()`` into entering ``LOCAL`` Genesis mode.
+    """
+    try:
+        from adk.control_plane import names_mcp_gateway
+
+        return bool(names_mcp_gateway(url))
+    except Exception:  # noqa: BLE001 - standalone fallback when awdk is absent
+        pass
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit((url or "").strip())
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return False
+    if not host:
+        return False
+    hosts = set(_MCP_GATEWAY_HOSTS)
+    for var in ("AITHER_MCP_URL", "AITHER_MCP_GATEWAY_URL"):
+        try:
+            other = urlsplit((os.environ.get(var) or "").strip())
+            if other.hostname:
+                hosts.add(other.hostname.lower())
+                if other.port and host == other.hostname.lower() and port == other.port:
+                    return True
+        except ValueError:
+            continue
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return port == _MCP_GATEWAY_LOCAL_PORT
+    return host in hosts
+
+
+def _ca_verify() -> "str | bool":
+    """TLS verification material for internal-CA HTTPS upstreams (never False)."""
+    from pathlib import Path
+
+    for candidate in (
+        os.environ.get("AITHER_CA_BUNDLE", "").strip(),
+        str(Path.home() / ".aither" / "ca.pem"),
+        "/etc/aither/ca.pem",
+    ):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return True
+
+
 async def _probe(url: str) -> bool:
     """Quick health check against a URL (2-second timeout)."""
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        async with httpx.AsyncClient(timeout=2.0, verify=_ca_verify()) as client:
             r = await client.get(f"{url.rstrip('/')}/health")
             return r.status_code == 200
     except Exception:  # noqa: BLE001 -- ImportError, connect refused, timeout: all "not up"
@@ -103,7 +159,13 @@ async def _probe(url: str) -> bool:
 
 async def detect_mode() -> RuntimeMode:
     """Probe backends and determine the runtime mode."""
-    if await _probe(GENESIS_URL):
+    genesis = (GENESIS_URL or "").strip()
+    if genesis and _names_mcp_gateway(genesis):
+        logger.warning(
+            "Ignoring GENESIS_URL=%r: points at an MCP-only gateway, not AitherGenesis",
+            genesis,
+        )
+    elif genesis and await _probe(genesis):
         return RuntimeMode.LOCAL
     if API_KEY and await _probe(CLOUD_GATEWAY_URL):
         return RuntimeMode.CLOUD
@@ -700,8 +762,8 @@ def main() -> None:
         help="Transport protocol (default: stdio)",
     )
     parser.add_argument(
-        "--host", default="0.0.0.0",
-        help="Bind host for SSE transport (default: 0.0.0.0)",
+        "--host", default="127.0.0.1",
+        help="Bind host for SSE transport (default: 127.0.0.1; set 0.0.0.0 with AITHER_MCP_KEY)",
     )
     parser.add_argument(
         "--port", type=int, default=8088,
